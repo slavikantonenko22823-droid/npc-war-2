@@ -1,0 +1,157 @@
+name: Build mod
+
+# Сборка Forge 1.12.2 мода Resource Contracts из ПЛОСКОГО репозитория (все файлы в корне, без папок).
+# Шаг "Restore project layout" сам раскладывает файлы по нужным папкам:
+#   *.java        -> по строке `package` в файле
+#   *.json        -> по содержимому (blockstate, модели, рецепты, default_resources), имена файлов не важны,
+#                    поэтому браузерные дубликаты вида "contract_desk (1).json" не мешают
+#   *.png, *.lang, mcmod.info, pack.mcmeta, gradle-wrapper.* -> в свои папки
+# Если в репозитории уже есть нормальная структура (src/main/java), она используется как есть.
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # нужно только для публикации релиза по тегу v*
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Restore project layout
+        shell: bash
+        run: |
+          set -e
+          zip_file="$(ls -1 *.zip 2>/dev/null | head -n 1 || true)"
+          if [ -n "$zip_file" ]; then
+            echo "Unpacking $zip_file"
+            mkdir -p work
+            unzip -q -o "$zip_file" -d work
+            gradle_file="$(find work -maxdepth 3 -name build.gradle | head -n 1)"
+            if [ -z "$gradle_file" ]; then
+              echo "::error::build.gradle was not found inside $zip_file"
+              exit 1
+            fi
+            ROOT="$(dirname "$gradle_file")"
+          elif [ -d src/main/java ]; then
+            echo "Project already has a folder structure, building as is."
+            ROOT=.
+          else
+            echo "Flat repository: restoring folders"
+            python3 - <<'PY'
+          import os, re, shutil, sys
+
+          OUT = "proj"
+          RES = OUT + "/src/main/resources"
+          produced = set()
+
+          def put(src, dst):
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              shutil.copy2(src, dst)
+              produced.add(dst)
+              print("  %-34s -> %s" % (src, dst))
+
+          for f in sorted(os.listdir(".")):
+              if not os.path.isfile(f):
+                  continue
+              if f.endswith(".java"):
+                  text = open(f, encoding="utf-8").read()
+                  m = re.search(r"^\s*package\s+([\w.]+)\s*;", text, re.M)
+                  if not m:
+                      sys.exit("::error::no package line in " + f)
+                  put(f, OUT + "/src/main/java/" + m.group(1).replace(".", "/") + "/" + f)
+              elif f in ("build.gradle", "settings.gradle", "gradle.properties", "gradlew", "gradlew.bat"):
+                  put(f, OUT + "/" + f)
+              elif f in ("gradle-wrapper.jar", "gradle-wrapper.properties"):
+                  put(f, OUT + "/gradle/wrapper/" + f)
+              elif f in ("mcmod.info", "pack.mcmeta"):
+                  put(f, RES + "/" + f)
+
+          required = [OUT + "/build.gradle", OUT + "/settings.gradle", OUT + "/gradlew",
+                      OUT + "/gradle/wrapper/gradle-wrapper.jar", OUT + "/gradle/wrapper/gradle-wrapper.properties",
+                      RES + "/mcmod.info", RES + "/pack.mcmeta"]
+          missing = [p for p in required if p not in produced]
+          if missing or not any(p.endswith(".java") for p in produced):
+              print("::error::missing files in the repository root: " + ", ".join(os.path.basename(p) for p in missing) + " (or no .java files)")
+              sys.exit(1)
+          print("Java files: %d" % sum(1 for p in produced if p.endswith(".java")))
+          PY
+            ROOT=proj
+          fi
+          if [ ! -d "$ROOT/src/main/java" ] || [ ! -f "$ROOT/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "::error::Project structure not found (src/main/java or gradle/wrapper/gradle-wrapper.jar is missing)."
+            ls -la
+            exit 1
+          fi
+          echo "Project root: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          chmod +x "$ROOT/gradlew"
+
+      - name: Pick a Forge version that is actually published
+        shell: bash
+        run: |
+          cd "$ROOT"
+          BASE=https://maven.minecraftforge.net/net/minecraftforge/forge
+          chosen=""
+          for b in 2860 2859 2858 2857 2856 2855 2854 2853 2852 2851 2850 2849 2848 2847 2846 2845 2844 2843 2842 2841 2840; do
+            v="1.12.2-14.23.5.$b"
+            code="$(curl -s -L -o /dev/null -r 0-0 -w '%{http_code}' "$BASE/$v/forge-$v-userdev.jar" || true)"
+            echo "$v userdev.jar: HTTP $code"
+            if [ "$code" = "200" ] || [ "$code" = "206" ]; then chosen="$v"; break; fi
+          done
+          if [ -z "$chosen" ]; then
+            echo "::error::На maven.minecraftforge.net не найден userdev.jar ни для одной версии 1.12.2-14.23.5.x (см. коды выше)."
+            exit 1
+          fi
+          sed -i -E "s/version = \"1\.12\.2-14\.23\.5\.[0-9]+\"/version = \"$chosen\"/" build.gradle
+          echo "Using Forge $chosen"
+          grep -n 'version = "1.12.2' build.gradle
+
+      - name: Cache Gradle and ForgeGradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('build.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build
+        shell: bash
+        run: |
+          cd "$ROOT"
+          ./gradlew setupCIWorkspace build --no-daemon --stacktrace
+          echo "--- build/libs"
+          ls -la build/libs
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar
+          path: |
+            ${{ env.ROOT }}/build/libs/*.jar
+            !${{ env.ROOT }}/build/libs/*-sources.jar
+          if-no-files-found: error
+
+      - name: Publish release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ROOT }}/build/libs/*.jar
+            !${{ env.ROOT }}/build/libs/*-sources.jar
